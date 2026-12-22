@@ -37,7 +37,7 @@ python scripts/consolidate.py --local
 ```
 
 수집기와 통합 스크립트는 둘 다 기본으로 프로젝트 루트의 CSV 를 쓰고 읽습니다.
-`consolidate.py` 는 CSV 가 배포된 데이터보다 오래됐거나 매장 수가 직전보다 20% 이상 줄면 중단합니다.
+`consolidate.py` 는 CSV 중 하나라도 배포된 데이터보다 오래됐거나 매장 수가 직전보다 20% 이상 줄면 중단합니다.
 
 ## 환경변수
 
@@ -46,7 +46,7 @@ python scripts/consolidate.py --local
 | `KAKAO_REST_API_KEY` | 없음 | 카카오 로컬 API 키. 없으면 Photon 만 쓰고 좌표는 임시로 저장해 다음 실행에서 다시 조회 |
 | `COLLECTOR_OUTPUT_DIR` | 프로젝트 루트 | 수집기가 CSV 를 쓰는 폴더 |
 | `GOODS_TOOLS_DIR` | 프로젝트 루트 | 통합 스크립트가 CSV 를 읽는 폴더. 위 값을 바꾸면 같이 바꿔야 함 |
-| `REDTABLE_MAX_DETAIL_FAILURE_RATIO` | `0.05` | 상세 페이지 실패를 허용하는 비율 |
+| `REDTABLE_MAX_DETAIL_FAILURE_RATIO` | `0.05` | 상세 페이지 실패를 허용하는 비율. 허용된 실패 매장은 그 주 목록에서 빠지므로 다른 채널에도 없으면 지도에 '사라짐' 으로 표시되고, 다음 수집에 성공하면 복구됨 |
 | `MAX_SHRINK_RATIO` | `0.2` | 매장 수 급감으로 보는 비율 |
 | `ALLOW_SHRINK` | 없음 | `1` 이면 급감 검사를 건너뜀 (`--allow-shrink` 와 같음) |
 

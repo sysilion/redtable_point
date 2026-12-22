@@ -89,7 +89,7 @@ NEW_WINDOW_DAYS = int(os.environ.get("NEW_WINDOW_DAYS", "21"))
 GONE_RETENTION_DAYS = int(os.environ.get("GONE_RETENTION_DAYS", "28"))
 
 # 채널별(또는 전체) 매장 수가 직전보다 이 비율 이상 줄면 수집이 덜 된 것으로
-# 보고 중단한다. 평소 주간 감소폭은 5% 안팎이다.
+# 보고 중단한다. 평소 채널별 주간 감소폭은 5% 이내다.
 MAX_SHRINK_RATIO = float(os.environ.get("MAX_SHRINK_RATIO", "0.2"))
 
 # 캐시 스키마 버전.
@@ -798,21 +798,21 @@ def _csv_stamp(path: str) -> str:
 
 
 def _reject_stale_sources(paths: list[str], argv) -> str | None:
-    """고른 CSV 가 이미 배포된 데이터보다 오래됐으면 이유를 돌려준다."""
+    """고른 CSV 중 하나라도 이미 배포된 데이터보다 오래됐으면 이유를 돌려준다."""
     if "--allow-stale" in argv:
         return None
     previous = _previous_data_date()
     if not previous:
         return None
     stamps = [(path, _csv_stamp(path)) for path in paths]
-    newest = max((stamp for _, stamp in stamps if stamp), default="")
-    if not newest or newest >= previous:
+    oldest = min((stamp for _, stamp in stamps if stamp), default="")
+    if not oldest or oldest >= previous:
         return None
     listing = "\n".join(
         f"      {os.path.basename(path)} ({stamp or '날짜 없음'})" for path, stamp in stamps
     )
     return (
-        f"고른 CSV 가 현재 배포된 데이터({previous})보다 오래됐습니다 (최신 {newest}).\n"
+        f"고른 CSV 가 현재 배포된 데이터({previous})보다 오래됐습니다 (가장 오래된 것 {oldest}).\n"
         f"{listing}\n"
         "    수집기를 먼저 돌리거나, 정말 되돌릴 생각이면 --allow-stale 을 주세요."
     )
@@ -1012,8 +1012,6 @@ def main(argv=None) -> int:
         df = load_and_normalize(path, label)
         print(f"  {label}: {os.path.basename(path)} ({len(df)} rows)")
         source_counts[label] = len(df)
-        # 좌표가 이미 있는 행은 건드리지 않는다.
-        df = geocode_missing(df, geocoders, cache)
         source_dfs.append(df)
 
     if not source_dfs:
@@ -1037,19 +1035,23 @@ def main(argv=None) -> int:
     # 공유하므로, 번호가 있으면 그것을 묶음 키로 쓴다.
     combined["group_key"] = combined.apply(_group_key, axis=1)
 
+    # source_counts 가 없던 옛 파일과 비교할 때도 전체 건수는 확인한다.
+    previous_counts = previous_meta.get("counts") or {}
+    previous_total = previous_counts.get("active", 0) + previous_counts.get("unmapped", 0)
+    store_count = combined["group_key"].nunique()
+    shrunk = _reject_shrunk_counts({"전체": previous_total}, {"전체": store_count}, argv)
+    if shrunk:
+        print(f"\n!! {shrunk}")
+        return 4
+
+    # 좌표가 이미 있는 행은 건드리지 않는다.
+    combined = geocode_missing(combined, geocoders, cache)
+
     combined = (
         combined.groupby("group_key", group_keys=False)
         .apply(consolidate_group, include_groups=False)
         .reset_index(drop=True)
     )
-    # source_counts 가 없던 옛 파일과 비교할 때도 전체 건수는 확인한다.
-    previous_counts = previous_meta.get("counts") or {}
-    previous_total = previous_counts.get("active", 0) + previous_counts.get("unmapped", 0)
-    shrunk = _reject_shrunk_counts({"전체": previous_total}, {"전체": len(combined)}, argv)
-    if shrunk:
-        print(f"\n!! {shrunk}")
-        return 4
-
     combined = jitter_overlapping(combined)
 
     geojson = to_geojson(combined)

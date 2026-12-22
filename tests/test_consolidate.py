@@ -261,11 +261,11 @@ def test_main_records_source_counts(workspace):
 def test_main_refuses_a_channel_that_shrank_and_writes_nothing(workspace):
     _write_csvs(workspace, "20261214", range(10), range(10), range(10))
     assert c.main(["--local"]) == 0
-    before = (workspace / "map_data.json").read_bytes()
+    before = {p.name: p.read_bytes() for p in workspace.glob("*.json")}
     # 전체 매장 수는 그대로여도 채널 하나가 줄면 잡아야 한다.
     _write_csvs(workspace, "20991221", range(10), range(8), range(10))
     assert c.main(["--local"]) == 4
-    assert (workspace / "map_data.json").read_bytes() == before
+    assert {p.name: p.read_bytes() for p in workspace.glob("*.json")} == before
     assert c.main(["--local", "--allow-shrink"]) == 0
     assert _read_map(workspace)["metadata"]["source_counts"]["ydp"] == 8
 
@@ -278,6 +278,31 @@ def test_main_checks_the_total_when_channel_counts_are_unknown(workspace):
     (workspace / "map_data.json").write_text(json.dumps(payload), encoding="utf-8")
     _write_csvs(workspace, "20991221", range(8), range(8), range(8))
     assert c.main(["--local"]) == 4
+
+
+def test_allow_shrink_environment_variable(monkeypatch):
+    # 워크플로의 allow_shrink 입력이 쓰는 경로
+    monkeypatch.setenv("ALLOW_SHRINK", "")
+    assert c._reject_shrunk_counts({"ydp": 10}, {"ydp": 1}, []) is not None
+    monkeypatch.setenv("ALLOW_SHRINK", "1")
+    assert c._reject_shrunk_counts({"ydp": 10}, {"ydp": 1}, []) is None
+
+
+def test_main_refuses_when_only_one_channel_is_stale(workspace):
+    meta = {"metadata": {"data_date": "2026-12-14"}, "features": []}
+    (workspace / "map_data.json").write_text(json.dumps(meta), encoding="utf-8")
+    _write_csvs(workspace, "20260618", [1], [2], [3])
+    (workspace / "must_eat_data_20260618.csv").rename(workspace / "must_eat_data_20261221.csv")
+    assert c.main(["--local"]) == 3
+    assert c.main(["--local", "--allow-stale"]) == 0
+
+
+def test_main_refuses_to_run_outside_ci_without_local_flag(workspace, monkeypatch):
+    for key in (*c.CI_ENV_KEYS, "ALLOW_LOCAL_WRITE"):
+        monkeypatch.delenv(key, raising=False)
+    _write_csvs(workspace, "20261214", [1], [2], [3])
+    assert c.main([]) == 2
+    assert not (workspace / "map_data.json").exists()
 
 
 def test_small_weekly_shrink_is_accepted():
@@ -351,6 +376,16 @@ def test_rejected_key_does_not_poison_the_cache(monkeypatch, kakao, status):
     row = _run(monkeypatch, cache, None)
     assert row["lat"] == 37.2
     assert cache[ADDRESS] == {"coords": [37.2, 126.2], "tier": "kakao-road"}
+
+
+def test_every_address_after_a_rejected_key_stays_provisional(monkeypatch, kakao):
+    kakao.status = 401
+    monkeypatch.setattr(c, "_init_photon", lambda: lambda query: (37.1, 126.1, "exact"))
+    df = pd.concat([_missing("서울 세종대로 1"), _missing("서울 세종대로 2")], ignore_index=True)
+    cache = {}
+    c.geocode_missing(df, c._init_geocoders(), cache)
+    assert kakao.calls == 1  # 거부된 뒤에는 더 부르지 않는다
+    assert [entry["provisional"] for entry in cache.values()] == [True, True]
 
 
 def test_rejected_key_does_not_cache_a_miss(monkeypatch, kakao):
