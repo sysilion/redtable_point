@@ -29,10 +29,13 @@ jobs:
         with:
           python-version: '3.12'
           cache: pip
-          cache-dependency-path: requirements.txt
+          cache-dependency-path: requirements.lock
 
       - name: Install dependencies
-        run: pip install -r requirements.txt
+        run: pip install -r requirements.lock
+
+      - name: Run tests
+        run: python -m pytest -q
 
       # 수집기는 목록 페이지를 하나라도 못 읽거나 상세 실패가 많으면 0이 아닌
       # 코드로 종료한다. 한 채널이라도 실패하면 반쪽짜리 지도를 배포하는 대신 잡을 실패시키고 지난주 데이터를 유지한다.
