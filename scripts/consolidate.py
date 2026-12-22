@@ -34,9 +34,9 @@ CONFIG_FILE = os.path.join(PROJECT_DIR, "config.json")
 DEFAULT_CONFIG = {
     "GOODS_TOOLS_DIR": "/Users/sysilion/goods_tools",
     "CSV_PATTERNS": [
-        ["must_eat_data_*.csv", "redtable", True],
-        ["ydp_store_data_*.csv", "ydp", False],
-        ["store_data_*.csv", "benepia", False],
+        ["must_eat_data_*.csv", "redtable"],
+        ["ydp_store_data_*.csv", "ydp"],
+        ["store_data_*.csv", "benepia"],
     ],
     "GEOCODE_DELAY_S": 1.0,
     "GEOCODE_TIMEOUT_S": 10,
@@ -958,7 +958,7 @@ def main(argv=None) -> int:
     source_dfs = []
 
     chosen = []
-    for pattern, _label, _has_coords in CSV_PATTERNS:
+    for pattern, _label in CSV_PATTERNS:
         path = find_latest_csv(pattern)
         if path:
             chosen.append(path)
@@ -970,7 +970,7 @@ def main(argv=None) -> int:
     previous_meta = _previous_metadata()
     source_counts = {}
 
-    for pattern, label, has_coords in CSV_PATTERNS:
+    for pattern, label in CSV_PATTERNS:
         path = find_latest_csv(pattern)
         if not path:
             print(f"  ! {label}: '{pattern}' 에 해당하는 CSV 없음 — 건너뜀")
@@ -978,8 +978,8 @@ def main(argv=None) -> int:
         df = load_and_normalize(path, label)
         print(f"  {label}: {os.path.basename(path)} ({len(df)} rows)")
         source_counts[label] = len(df)
-        if not has_coords:
-            df = geocode_missing(df, geocoders, cache)
+        # 좌표가 이미 있는 행은 건드리지 않는다.
+        df = geocode_missing(df, geocoders, cache)
         source_dfs.append(df)
 
     if not source_dfs:

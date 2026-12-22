@@ -283,3 +283,19 @@ def test_main_checks_the_total_when_channel_counts_are_unknown(workspace):
 def test_small_weekly_shrink_is_accepted():
     before = {"redtable": 158, "benepia": 210}
     assert c._reject_shrunk_counts(before, {"redtable": 151, "benepia": 200}, []) is None
+
+
+def test_redtable_rows_without_coordinates_are_geocoded(workspace):
+    _write_csvs(workspace, "20261214", [1], [2], [3], coords=False)
+    assert c.main(["--local"]) == 0
+    assert _read_map(workspace)["metadata"]["counts"]["unmapped"] == 0
+
+
+def test_geocoding_leaves_existing_coordinates_alone(workspace):
+    _write_csvs(workspace, "20261214", [1], [2], [3])
+    assert c.main(["--local"]) == 0
+    points = {
+        f["properties"]["title"]: f["geometry"]["coordinates"]
+        for f in _read_map(workspace)["features"]
+    }
+    assert points["매장1"] == [126.91, 37.51]
