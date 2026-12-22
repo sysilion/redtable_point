@@ -181,6 +181,16 @@ def load_and_normalize(filepath: str, source: str) -> pd.DataFrame:
     return out
 
 
+class ProviderUnavailable(GeocoderServiceError):
+    """이번 실행 동안 지오코더를 쓸 수 없다 (키 없음·키 거부)."""
+
+
+def _warn(message: str) -> None:
+    """경고를 찍는다. GitHub Actions 에서는 실행 요약에도 드러나게 한다."""
+    prefix = "::warning::" if os.environ.get("GITHUB_ACTIONS") == "true" else "  ! "
+    print(f"{prefix}{message}")
+
+
 def _init_photon():
     geolocator = Photon(timeout=GEOCODE_TIMEOUT_S)
     # swallow_exceptions 의 기본값은 True 이다. 그대로 두면 타임아웃·서비스 오류가
@@ -206,9 +216,18 @@ def _init_photon():
 
 
 def _init_kakao():
-    """카카오 로컬 주소 검색 조회 함수. 키가 없으면 None 을 돌려준다."""
+    """카카오 로컬 주소 검색 조회 함수.
+
+    키가 없거나 거부되면 ProviderUnavailable 을 낸다. '결과 없음' 과 구분해야
+    그때 얻은 Photon 결과가 캐시에 확정값으로 남지 않는다.
+    """
     if not KAKAO_API_KEY:
-        return None
+        _warn("KAKAO_REST_API_KEY 가 없어 Photon(OSM) 만 사용합니다. 좌표 정확도가 떨어집니다.")
+
+        def no_key(_query: str):
+            raise ProviderUnavailable("카카오 키 없음")
+
+        return no_key
 
     session = requests.Session()
     session.headers.update({"Authorization": f"KakaoAK {KAKAO_API_KEY}"})
@@ -217,7 +236,7 @@ def _init_kakao():
 
     def kakao_lookup(query: str):
         if disabled["value"]:
-            return None
+            raise ProviderUnavailable("카카오 키 거부됨")
         # ", South Korea" 는 Photon 을 위한 접미사다. 카카오에는 방해만 된다.
         clean = re.sub(r",\s*South Korea\s*$", "", query).strip().strip(",")
         if not clean:
@@ -231,10 +250,10 @@ def _init_kakao():
             )
         except requests.RequestException as exc:
             raise GeocoderServiceError(f"카카오 요청 실패: {exc}") from exc
-        if resp.status_code == 401:
+        if resp.status_code in (401, 403):
             disabled["value"] = True
-            print("  ! 카카오 REST API 키가 거부되었습니다 (401) — 이후 Photon 만 씁니다.")
-            return None
+            _warn(f"카카오 REST API 키가 거부되었습니다 ({resp.status_code}). 이후 Photon 만 씁니다.")
+            raise ProviderUnavailable("카카오 키 거부됨")
         if resp.status_code in (429, 500, 502, 503, 504):
             raise GeocoderServiceError(f"카카오 일시 오류 {resp.status_code}")
         if resp.status_code != 200:
@@ -298,14 +317,7 @@ def _pick_kakao(docs, want_num):
 
 def _init_geocoders() -> list[tuple[str, object]]:
     """조회 순서대로 (이름, 함수) 목록을 만든다. 앞의 것이 실패하면 다음으로."""
-    geocoders = []
-    kakao = _init_kakao()
-    if kakao is not None:
-        geocoders.append(("kakao", kakao))
-    else:
-        print("  ! KAKAO_REST_API_KEY 가 없어 Photon(OSM) 만 사용합니다.")
-    geocoders.append(("photon", _init_photon()))
-    return geocoders
+    return [("kakao", _init_kakao()), ("photon", _init_photon())]
 
 
 def _load_cache() -> dict:
@@ -456,8 +468,8 @@ def _geocode_address(geocoders, raw_addr: str):
     """Geocode one address, trying each provider then each query variant.
 
     Returns (coords, tier, had_error) where coords is (lat, lon) or None.
-    `had_error` marks a transient failure: the caller must not cache those,
-    otherwise one network hiccup blacklists the address forever.
+    `had_error` marks a transient failure: the caller must not cache those as
+    final, otherwise one network hiccup or a rejected key sticks forever.
     """
     had_error = False
     queries = _clean_address(raw_addr)
@@ -469,6 +481,10 @@ def _geocode_address(geocoders, raw_addr: str):
                 # 질의 자체가 잘못된 경우 — 재시도해도 의미 없으므로 다음 변형으로.
                 print(f"    ! [{name}] 잘못된 질의 {query!r}: {exc}")
                 continue
+            except ProviderUnavailable:
+                # 이유는 이미 한 번 경고했다. 남은 변형도 같은 결과이므로 건너뛴다.
+                had_error = True
+                break
             except GeocoderServiceError as exc:
                 had_error = True
                 print(f"    ! [{name}] 지오코더 오류 {query!r}: {exc}")
@@ -500,8 +516,9 @@ def geocode_missing(df: pd.DataFrame, geocoders, cache: dict) -> pd.DataFrame:
             skipped += 1
             continue
 
-        if raw_addr in cache:
-            cached = cache[raw_addr]
+        cached = cache.get(raw_addr)
+        # provisional 은 앞순위 지오코더가 실패한 채 얻은 좌표다. 다시 조회한다.
+        if raw_addr in cache and not (cached and cached.get("provisional")):
             if cached:
                 df.at[idx, "lat"] = cached["coords"][0]
                 df.at[idx, "lon"] = cached["coords"][1]
@@ -512,10 +529,16 @@ def geocode_missing(df: pd.DataFrame, geocoders, cache: dict) -> pd.DataFrame:
             df.at[idx, "lat"] = coords[0]
             df.at[idx, "lon"] = coords[1]
             cache[raw_addr] = {"coords": [coords[0], coords[1]], "tier": tier}
+            if had_error:
+                cache[raw_addr]["provisional"] = True
             tiers[tier] = tiers.get(tier, 0) + 1
             resolved += 1
         elif had_error:
             # 일시적 실패 — 캐싱하지 않고 다음 실행에서 다시 시도한다.
+            # 지난 실행의 임시 좌표가 있으면 핀을 빼는 대신 그것을 쓴다.
+            if cached:
+                df.at[idx, "lat"] = cached["coords"][0]
+                df.at[idx, "lon"] = cached["coords"][1]
             failed += 1
             continue
         else:

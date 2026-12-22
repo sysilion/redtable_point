@@ -299,3 +299,92 @@ def test_geocoding_leaves_existing_coordinates_alone(workspace):
         for f in _read_map(workspace)["features"]
     }
     assert points["매장1"] == [126.91, 37.51]
+
+
+# ── 지오코드 캐시 ────────────────────────────────────────────────────
+
+ADDRESS = "서울 중구 삼일대로 299"
+
+
+def _missing(address=ADDRESS):
+    nan = float("nan")
+    return pd.DataFrame([{"address": address, "lat": nan, "lon": nan}])
+
+
+@pytest.fixture
+def kakao(monkeypatch, tmp_path):
+    """상태 코드와 본문을 정할 수 있는 가짜 카카오 API."""
+    state = SimpleNamespace(status=200, documents=[], calls=0)
+
+    class FakeSession:
+        def __init__(self):
+            self.headers = {}
+
+        def get(self, _url, **_kwargs):
+            state.calls += 1
+            return SimpleNamespace(
+                status_code=state.status, json=lambda: {"documents": state.documents}
+            )
+
+    monkeypatch.setattr(c.requests, "Session", FakeSession)
+    monkeypatch.setattr(c, "KAKAO_API_KEY", "test")
+    monkeypatch.setattr(c, "KAKAO_DELAY_S", 0)
+    monkeypatch.setattr(c, "CACHE_FILE", str(tmp_path / "cache.json"))
+    return state
+
+
+def _run(monkeypatch, cache, photon_result):
+    monkeypatch.setattr(c, "_init_photon", lambda: lambda query: photon_result)
+    return c.geocode_missing(_missing(), c._init_geocoders(), cache).loc[0]
+
+
+@pytest.mark.parametrize("status", [401, 403])
+def test_rejected_key_does_not_poison_the_cache(monkeypatch, kakao, status):
+    cache = {}
+    kakao.status = status
+    row = _run(monkeypatch, cache, (37.1, 126.1, "street"))
+    assert row["lat"] == 37.1  # 이번 주 지도에는 그대로 쓴다
+    assert kakao.calls == 1
+
+    kakao.status = 200
+    kakao.documents = [_doc("ROAD_ADDR", "299", y="37.2", x="126.2")]
+    row = _run(monkeypatch, cache, None)
+    assert row["lat"] == 37.2
+    assert cache[ADDRESS] == {"coords": [37.2, 126.2], "tier": "kakao-road"}
+
+
+def test_rejected_key_does_not_cache_a_miss(monkeypatch, kakao):
+    cache = {}
+    kakao.status = 401
+    _run(monkeypatch, cache, None)
+    assert cache == {}
+
+
+def test_missing_key_keeps_photon_results_provisional(monkeypatch, kakao):
+    monkeypatch.setattr(c, "KAKAO_API_KEY", "")
+    cache = {}
+    _run(monkeypatch, cache, (37.1, 126.1, "exact"))
+    assert cache[ADDRESS]["provisional"] is True
+    # 재시도마저 실패하면 임시 좌표라도 쓴다.
+    assert _run(monkeypatch, cache, None)["lat"] == 37.1
+    assert cache[ADDRESS]["provisional"] is True
+
+
+def test_confirmed_results_are_cached_and_reused(monkeypatch, kakao):
+    cache = {}
+    assert _run(monkeypatch, cache, (37.1, 126.1, "exact"))["lat"] == 37.1
+    assert "provisional" not in cache[ADDRESS]
+    calls = kakao.calls
+    _run(monkeypatch, cache, None)
+    assert kakao.calls == calls
+
+    cache = {}
+    _run(monkeypatch, cache, None)
+    assert cache == {ADDRESS: None}
+
+
+def test_rejected_key_is_reported_as_a_ci_warning(monkeypatch, kakao, capsys):
+    monkeypatch.setenv("GITHUB_ACTIONS", "true")
+    kakao.status = 401
+    _run(monkeypatch, {}, None)
+    assert "::warning::카카오 REST API 키가 거부" in capsys.readouterr().out
