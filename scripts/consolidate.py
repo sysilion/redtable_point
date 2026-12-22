@@ -1,13 +1,20 @@
 #!/usr/bin/env python3
 """
-consolidate.py — Merge latest CSV files from goods_tools/ into a single GeoJSON.
+consolidate.py — 채널별 최신 CSV 를 합쳐 지도용 GeoJSON 하나로 만든다.
 
-Finds the latest CSV for each of redtable, ydp, and benepia patterns,
-geocodes missing coordinates via Photon (no API key needed), and
-outputs a unified GeoJSON FeatureCollection ready for a web frontend.
+redtable·ydp·benepia 의 최신 CSV 를 GOODS_TOOLS_DIR(기본값: 프로젝트 루트)에서
+찾아 다음 순서로 처리한다.
+
+  1. 배포된 데이터보다 오래된 CSV 이거나 매장 수가 급감했으면 중단한다.
+  2. 좌표가 없는 행을 지오코딩한다. 카카오 로컬 API(KAKAO_REST_API_KEY)를 먼저
+     쓰고, 키가 없거나 결과가 없으면 Photon(OSM)으로 떨어진다.
+  3. 같은 매장을 하나로 합치고, 지난주와 비교해 신규·사라짐 상태를 붙인다.
+
+data/map_data.json, data/store_history.json, scripts/.geocode_cache.json 을 쓴다.
+이 파일들은 주간 CI 가 갱신하므로 로컬 실행은 --local 없이는 거부된다.
 
 Usage:
-    python3 scripts/consolidate.py
+    python3 scripts/consolidate.py [--local] [--allow-stale] [--allow-shrink]
 """
 
 import os
