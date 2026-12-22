@@ -1,5 +1,6 @@
 """consolidate.py 의 순수 로직 테스트. 고정 입력만 쓴다."""
 
+import json
 from datetime import date, timedelta
 from types import SimpleNamespace
 
@@ -210,3 +211,75 @@ def test_consolidate_group_merges_channels():
     assert merged["address"] == "서울 중구 삼일대로 299"
     assert (merged["lat"], merged["phone"], merged["category"]) == (37.5, "02-1", "한식")
     assert {link["source"] for link in c._parse_links(merged)} == {"redtable", "ydp", "benepia"}
+
+
+# ── main (임시 디렉터리에서 끝까지) ──────────────────────────────────
+
+
+@pytest.fixture
+def workspace(tmp_path, monkeypatch):
+    """data/·캐시·CSV 를 모두 임시 폴더로 돌리고 지오코더를 가짜로 바꾼다."""
+    monkeypatch.setattr(c, "GOODS_TOOLS_DIR", str(tmp_path))
+    monkeypatch.setattr(c, "OUTPUT_FILE", str(tmp_path / "map_data.json"))
+    monkeypatch.setattr(c, "HISTORY_FILE", str(tmp_path / "store_history.json"))
+    monkeypatch.setattr(c, "CACHE_FILE", str(tmp_path / "cache.json"))
+    monkeypatch.setattr(
+        c, "_init_geocoders", lambda: [("kakao", lambda query: (37.5, 126.9, "kakao-road"))]
+    )
+    monkeypatch.delenv("ALLOW_SHRINK", raising=False)
+    return tmp_path
+
+
+def _write_csvs(folder, day, redtable, ydp, benepia, coords=True):
+    """채널별 매장 번호 목록으로 CSV 를 만든다."""
+    for prefix, numbers in (
+        ("must_eat_data", redtable), ("ydp_store_data", ydp), ("store_data", benepia)
+    ):
+        rows = [
+            {"Title": f"매장{n}", "Address": f"서울 중구 세종대로 {n}", "Phone": "",
+             "Category": "한식", "Link": f"https://redtable.global/ko/food/{n}"}
+            for n in numbers
+        ]
+        if prefix == "must_eat_data":
+            for row in rows:
+                row["Latitude"], row["Longitude"] = ("37.51", "126.91") if coords else ("", "")
+        pd.DataFrame(rows).to_csv(folder / f"{prefix}_{day}.csv", index=False)
+
+
+def _read_map(folder):
+    return json.loads((folder / "map_data.json").read_text(encoding="utf-8"))
+
+
+def test_main_records_source_counts(workspace):
+    _write_csvs(workspace, "20261214", range(10), range(5, 15), range(12, 20))
+    assert c.main(["--local"]) == 0
+    meta = _read_map(workspace)["metadata"]
+    assert meta["source_counts"] == {"redtable": 10, "ydp": 10, "benepia": 8}
+    assert meta["counts"]["active"] == 20
+
+
+def test_main_refuses_a_channel_that_shrank_and_writes_nothing(workspace):
+    _write_csvs(workspace, "20261214", range(10), range(10), range(10))
+    assert c.main(["--local"]) == 0
+    before = (workspace / "map_data.json").read_bytes()
+    # 전체 매장 수는 그대로여도 채널 하나가 줄면 잡아야 한다.
+    _write_csvs(workspace, "20991221", range(10), range(8), range(10))
+    assert c.main(["--local"]) == 4
+    assert (workspace / "map_data.json").read_bytes() == before
+    assert c.main(["--local", "--allow-shrink"]) == 0
+    assert _read_map(workspace)["metadata"]["source_counts"]["ydp"] == 8
+
+
+def test_main_checks_the_total_when_channel_counts_are_unknown(workspace):
+    _write_csvs(workspace, "20261214", range(10), range(10), range(10))
+    assert c.main(["--local"]) == 0
+    payload = _read_map(workspace)
+    del payload["metadata"]["source_counts"]
+    (workspace / "map_data.json").write_text(json.dumps(payload), encoding="utf-8")
+    _write_csvs(workspace, "20991221", range(8), range(8), range(8))
+    assert c.main(["--local"]) == 4
+
+
+def test_small_weekly_shrink_is_accepted():
+    before = {"redtable": 158, "benepia": 210}
+    assert c._reject_shrunk_counts(before, {"redtable": 151, "benepia": 200}, []) is None

@@ -77,6 +77,10 @@ NEW_WINDOW_DAYS = int(os.environ.get("NEW_WINDOW_DAYS", "21"))
 # 지운다. 제휴 목록이 일시적으로 덜 긁힌 주를 흡수할 만큼은 길어야 한다.
 GONE_RETENTION_DAYS = int(os.environ.get("GONE_RETENTION_DAYS", "28"))
 
+# 채널별(또는 전체) 매장 수가 직전보다 이 비율 이상 줄면 수집이 덜 된 것으로
+# 보고 중단한다. 평소 주간 감소폭은 5% 안팎이다.
+MAX_SHRINK_RATIO = float(os.environ.get("MAX_SHRINK_RATIO", "0.2"))
+
 # 캐시 스키마 버전.
 #   v1 → v2: Photon 1순위를 번지 검증 없이 담아 호실 번호("B111")에 매칭된
 #            좌표가 섞여 있었다.
@@ -736,17 +740,21 @@ def _local_write_allowed(argv) -> bool:
     return "--local" in argv or os.environ.get("ALLOW_LOCAL_WRITE") == "1"
 
 
-def _previous_data_date() -> str:
-    """직전 map_data.json 이 어느 날짜 기준인지. 없으면 빈 문자열."""
+def _previous_metadata() -> dict:
+    """직전 map_data.json 의 metadata. 없으면 빈 dict."""
     if not os.path.exists(OUTPUT_FILE):
-        return ""
+        return {}
     try:
         with open(OUTPUT_FILE, "r", encoding="utf-8") as f:
             payload = json.load(f)
     except (json.JSONDecodeError, OSError):
-        return ""
-    metadata = (payload or {}).get("metadata") or {}
-    return _safe_str(metadata.get("data_date"))
+        return {}
+    return (payload or {}).get("metadata") or {}
+
+
+def _previous_data_date() -> str:
+    """직전 map_data.json 이 어느 날짜 기준인지. 없으면 빈 문자열."""
+    return _safe_str(_previous_metadata().get("data_date"))
 
 
 def _csv_stamp(path: str) -> str:
@@ -773,6 +781,33 @@ def _reject_stale_sources(paths: list[str], argv) -> str | None:
         f"고른 CSV 가 현재 배포된 데이터({previous})보다 오래됐습니다 (최신 {newest}).\n"
         f"{listing}\n"
         "    수집기를 먼저 돌리거나, 정말 되돌릴 생각이면 --allow-stale 을 주세요."
+    )
+
+
+def _shrink_allowed(argv) -> bool:
+    return "--allow-shrink" in argv or os.environ.get("ALLOW_SHRINK") == "1"
+
+
+def _reject_shrunk_counts(previous: dict, current: dict, argv) -> str | None:
+    """매장 수가 직전보다 크게 줄었으면 이유를 돌려준다.
+
+    부분 수집을 그대로 통합하면 빠진 매장이 전부 '사라짐' 으로 찍힌다.
+    직전 기록이 없는 항목은 비교하지 않는다.
+    """
+    if _shrink_allowed(argv):
+        return None
+    shrunk = []
+    for name, before in previous.items():
+        now = current.get(name, 0)
+        if before > 0 and (before - now) / before >= MAX_SHRINK_RATIO:
+            shrunk.append(f"      {name}: {before} -> {now}")
+    if not shrunk:
+        return None
+    listing = "\n".join(shrunk)
+    return (
+        f"매장 수가 직전보다 {MAX_SHRINK_RATIO:.0%} 이상 줄었습니다. 수집이 덜 됐을 수 있습니다.\n"
+        f"{listing}\n"
+        "    실제로 줄어든 것이 맞으면 --allow-shrink (또는 ALLOW_SHRINK=1) 를 주세요."
     )
 
 
@@ -932,6 +967,9 @@ def main(argv=None) -> int:
         print(f"\n!! {stale}")
         return 3
 
+    previous_meta = _previous_metadata()
+    source_counts = {}
+
     for pattern, label, has_coords in CSV_PATTERNS:
         path = find_latest_csv(pattern)
         if not path:
@@ -939,6 +977,7 @@ def main(argv=None) -> int:
             continue
         df = load_and_normalize(path, label)
         print(f"  {label}: {os.path.basename(path)} ({len(df)} rows)")
+        source_counts[label] = len(df)
         if not has_coords:
             df = geocode_missing(df, geocoders, cache)
         source_dfs.append(df)
@@ -948,6 +987,11 @@ def main(argv=None) -> int:
         print("!! 수집기가 먼저 실행됐는지, 경로가 맞는지 확인하세요.")
         _save_cache(cache)
         return 1
+
+    shrunk = _reject_shrunk_counts(previous_meta.get("source_counts") or {}, source_counts, argv)
+    if shrunk:
+        print(f"\n!! {shrunk}")
+        return 4
 
     combined = pd.concat(source_dfs, ignore_index=True)
     raw_count = len(combined)
@@ -964,6 +1008,14 @@ def main(argv=None) -> int:
         .apply(consolidate_group, include_groups=False)
         .reset_index(drop=True)
     )
+    # source_counts 가 없던 옛 파일과 비교할 때도 전체 건수는 확인한다.
+    previous_counts = previous_meta.get("counts") or {}
+    previous_total = previous_counts.get("active", 0) + previous_counts.get("unmapped", 0)
+    shrunk = _reject_shrunk_counts({"전체": previous_total}, {"전체": len(combined)}, argv)
+    if shrunk:
+        print(f"\n!! {shrunk}")
+        return 4
+
     combined = jitter_overlapping(combined)
 
     geojson = to_geojson(combined)
@@ -980,6 +1032,8 @@ def main(argv=None) -> int:
     history = _load_history()
     previous = _load_previous_features()
     counts = apply_history(geojson, history, previous, today, unmapped_keys)
+    # 다음 주 급감 여부를 채널별로 비교하기 위한 기준값.
+    geojson["metadata"]["source_counts"] = source_counts
 
     _write_json_atomic(OUTPUT_FILE, geojson)
     _save_history(history, today)

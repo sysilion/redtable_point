@@ -4,6 +4,11 @@ on:
   schedule:
     - cron: '0 0 * * 1' # 매주 월요일 0시
   workflow_dispatch: # 수동 실행 가능
+    inputs:
+      allow_shrink:
+        description: '매장 수가 크게 줄어도 반영 (실제 감소를 확인한 경우만)'
+        type: boolean
+        default: false
 
 # 이전 실행이 아직 돌고 있으면 겹치지 않게 한다.
 concurrency:
@@ -29,8 +34,8 @@ jobs:
       - name: Install dependencies
         run: pip install -r requirements.txt
 
-      # 수집기는 결과가 비면 0이 아닌 코드로 종료한다. 한 채널이라도 실패하면
-      # 반쪽짜리 지도를 배포하는 대신 잡을 실패시키고 지난주 데이터를 유지한다.
+      # 수집기는 목록 페이지를 하나라도 못 읽거나 상세 실패가 많으면 0이 아닌
+      # 코드로 종료한다. 한 채널이라도 실패하면 반쪽짜리 지도를 배포하는 대신 잡을 실패시키고 지난주 데이터를 유지한다.
       - name: Run collection scripts
         run: |
           python collectors/redtable.py
@@ -42,6 +47,7 @@ jobs:
       - name: Consolidate data
         env:
           GOODS_TOOLS_DIR: .
+          ALLOW_SHRINK: ${{ inputs.allow_shrink && '1' || '' }}
           KAKAO_REST_API_KEY: ${{ secrets.KAKAO_REST_API_KEY }}
         run: python scripts/consolidate.py
 
