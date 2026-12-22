@@ -30,6 +30,9 @@ CSV_COLUMNS = ["Title", "Link", "Address", "Phone", "Category", "Latitude", "Lon
 MAX_OFFSET = int(os.environ.get("REDTABLE_MAX_OFFSET", "30"))
 # 상세 페이지는 매장당 1회씩 요청하므로 간격을 둔다.
 DETAIL_DELAY_S = float(os.environ.get("REDTABLE_DETAIL_DELAY_S", "1.0"))
+# 상세 실패가 이 비율을 넘으면 수집 전체를 실패로 본다. 상세 페이지 한두 개가
+# 영구히 깨졌다고 매주 잡이 죽지는 않도록 0 이 아닌 값으로 둔다.
+MAX_DETAIL_FAILURE_RATIO = float(os.environ.get("REDTABLE_MAX_DETAIL_FAILURE_RATIO", "0.05"))
 
 # 구버전 마크업: <a href="...query=37.5,126.9">
 LEGACY_QUERY_RE = re.compile(r"query=(-?[\d.]+),\s*(-?[\d.]+)")
@@ -61,8 +64,8 @@ def _parse_coords(store_soup) -> tuple[str, str]:
     """Pull the store coordinates out of whichever map markup the page uses.
 
     사이트가 지도 링크 구조를 바꾼 적이 있어(<a href=...query=> -> div.find-route
-    의 onclick) 두 형태를 모두 시도하고, 마지막에 페이지 전체를 훑는다. 좌표를
-    놓치면 redtable 행은 지오코딩 대상도 아니어서 지도에서 그대로 사라진다.
+    의 onclick) 두 형태를 모두 시도하고, 마지막에 페이지 전체를 훑는다. 그래도
+    놓친 행은 consolidate.py 가 주소로 지오코딩한다.
     """
     store_map = store_soup.find("div", class_="store-map")
     scopes = [scope for scope in (store_map, store_soup) if scope is not None]
@@ -95,8 +98,11 @@ def _parse_store_detail(store_soup) -> dict:
     }
 
 
-def _collect_cards(session) -> list[dict]:
-    """Walk the offset-paged must-eat list, returning {Title, Link} entries."""
+def _collect_cards(session) -> list[dict] | None:
+    """Walk the offset-paged must-eat list, returning {Title, Link} entries.
+
+    목록 페이지를 하나라도 못 읽으면 None 을 돌려준다.
+    """
     cards: list[dict] = []
     seen_links: set[str] = set()
 
@@ -105,7 +111,7 @@ def _collect_cards(session) -> list[dict]:
         soup = fetch_soup(session, LIST_URL, params=params)
         if soup is None:
             print(f"[오프셋 {offset}] 목록을 가져오지 못해 중단합니다.")
-            break
+            return None
 
         found = soup.find_all("div", class_="card-musteat")
         if not found:
@@ -132,6 +138,9 @@ def _collect_cards(session) -> list[dict]:
 def main() -> int:
     session = make_session()
     cards = _collect_cards(session)
+    if cards is None:
+        print("!! 목록이 불완전해 CSV 를 쓰지 않습니다.")
+        return 1
     print(f"목록에서 찾은 매장: {len(cards)}개")
     if not cards:
         print("!! 목록이 비어 있어 CSV 를 쓰지 않습니다.")
@@ -157,6 +166,9 @@ def main() -> int:
     print(f"상세 수집 완료: {len(rows)}건 (실패 {detail_failures}건)")
     if not rows:
         print("!! 상세 정보를 한 건도 못 가져와 CSV 를 쓰지 않습니다.")
+        return 1
+    if detail_failures / len(cards) > MAX_DETAIL_FAILURE_RATIO:
+        print(f"!! 상세 실패가 허용 비율({MAX_DETAIL_FAILURE_RATIO:.0%})을 넘어 CSV 를 쓰지 않습니다.")
         return 1
 
     save_csv(rows, OUTPUT_PREFIX, columns=CSV_COLUMNS)

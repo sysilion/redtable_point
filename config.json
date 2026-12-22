@@ -1,9 +1,9 @@
 {
-    "GOODS_TOOLS_DIR": "/Users/sysilion/goods_tools",
+    "GOODS_TOOLS_DIR": ".",
     "CSV_PATTERNS": [
-        ["must_eat_data_*.csv", "redtable", true],
-        ["ydp_store_data_*.csv", "ydp", false],
-        ["store_data_*.csv", "benepia", false]
+        ["must_eat_data_*.csv", "redtable"],
+        ["ydp_store_data_*.csv", "ydp"],
+        ["store_data_*.csv", "benepia"]
     ],
     "GEOCODE_DELAY_S": 1.0,
     "GEOCODE_TIMEOUT_S": 10

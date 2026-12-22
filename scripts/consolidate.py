@@ -1,13 +1,20 @@
 #!/usr/bin/env python3
 """
-consolidate.py — Merge latest CSV files from goods_tools/ into a single GeoJSON.
+consolidate.py — 채널별 최신 CSV 를 합쳐 지도용 GeoJSON 하나로 만든다.
 
-Finds the latest CSV for each of redtable, ydp, and benepia patterns,
-geocodes missing coordinates via Photon (no API key needed), and
-outputs a unified GeoJSON FeatureCollection ready for a web frontend.
+redtable·ydp·benepia 의 최신 CSV 를 GOODS_TOOLS_DIR(기본값: 프로젝트 루트)에서
+찾아 다음 순서로 처리한다.
+
+  1. 배포된 데이터보다 오래된 CSV 이거나 매장 수가 급감했으면 중단한다.
+  2. 좌표가 없는 행을 지오코딩한다. 카카오 로컬 API(KAKAO_REST_API_KEY)를 먼저
+     쓰고, 키가 없거나 결과가 없으면 Photon(OSM)으로 떨어진다.
+  3. 같은 매장을 하나로 합치고, 지난주와 비교해 신규·사라짐 상태를 붙인다.
+
+data/map_data.json, data/store_history.json, scripts/.geocode_cache.json 을 쓴다.
+이 파일들은 주간 CI 가 갱신하므로 로컬 실행은 --local 없이는 거부된다.
 
 Usage:
-    python3 scripts/consolidate.py
+    python3 scripts/consolidate.py [--local] [--allow-stale] [--allow-shrink]
 """
 
 import os
@@ -32,11 +39,11 @@ PROJECT_DIR = os.path.dirname(SCRIPT_DIR)
 CONFIG_FILE = os.path.join(PROJECT_DIR, "config.json")
 
 DEFAULT_CONFIG = {
-    "GOODS_TOOLS_DIR": "/Users/sysilion/goods_tools",
+    "GOODS_TOOLS_DIR": ".",
     "CSV_PATTERNS": [
-        ["must_eat_data_*.csv", "redtable", True],
-        ["ydp_store_data_*.csv", "ydp", False],
-        ["store_data_*.csv", "benepia", False],
+        ["must_eat_data_*.csv", "redtable"],
+        ["ydp_store_data_*.csv", "ydp"],
+        ["store_data_*.csv", "benepia"],
     ],
     "GEOCODE_DELAY_S": 1.0,
     "GEOCODE_TIMEOUT_S": 10,
@@ -56,7 +63,11 @@ def load_config() -> dict:
 
 
 CONFIG = load_config()
-GOODS_TOOLS_DIR = os.environ.get("GOODS_TOOLS_DIR", CONFIG["GOODS_TOOLS_DIR"])
+# 설정 파일의 상대경로는 실행 위치가 아니라 프로젝트 루트 기준이다. 수집기도
+# 기본으로 프로젝트 루트에 CSV 를 쓴다. 환경변수는 준 값을 그대로 쓴다.
+GOODS_TOOLS_DIR = os.environ.get("GOODS_TOOLS_DIR") or os.path.normpath(
+    os.path.join(PROJECT_DIR, CONFIG["GOODS_TOOLS_DIR"])
+)
 CSV_PATTERNS = CONFIG["CSV_PATTERNS"]
 GEOCODE_DELAY_S = CONFIG["GEOCODE_DELAY_S"]
 GEOCODE_TIMEOUT_S = CONFIG["GEOCODE_TIMEOUT_S"]
@@ -76,6 +87,10 @@ NEW_WINDOW_DAYS = int(os.environ.get("NEW_WINDOW_DAYS", "21"))
 # 목록에서 빠진 매장을 지도에 남겨 두는 기간. 이 기간이 지나면 이력에서도
 # 지운다. 제휴 목록이 일시적으로 덜 긁힌 주를 흡수할 만큼은 길어야 한다.
 GONE_RETENTION_DAYS = int(os.environ.get("GONE_RETENTION_DAYS", "28"))
+
+# 채널별(또는 전체) 매장 수가 직전보다 이 비율 이상 줄면 수집이 덜 된 것으로
+# 보고 중단한다. 평소 채널별 주간 감소폭은 5% 이내다.
+MAX_SHRINK_RATIO = float(os.environ.get("MAX_SHRINK_RATIO", "0.2"))
 
 # 캐시 스키마 버전.
 #   v1 → v2: Photon 1순위를 번지 검증 없이 담아 호실 번호("B111")에 매칭된
@@ -177,6 +192,16 @@ def load_and_normalize(filepath: str, source: str) -> pd.DataFrame:
     return out
 
 
+class ProviderUnavailable(GeocoderServiceError):
+    """이번 실행 동안 지오코더를 쓸 수 없다 (키 없음·키 거부)."""
+
+
+def _warn(message: str) -> None:
+    """경고를 찍는다. GitHub Actions 에서는 실행 요약에도 드러나게 한다."""
+    prefix = "::warning::" if os.environ.get("GITHUB_ACTIONS") == "true" else "  ! "
+    print(f"{prefix}{message}")
+
+
 def _init_photon():
     geolocator = Photon(timeout=GEOCODE_TIMEOUT_S)
     # swallow_exceptions 의 기본값은 True 이다. 그대로 두면 타임아웃·서비스 오류가
@@ -202,9 +227,18 @@ def _init_photon():
 
 
 def _init_kakao():
-    """카카오 로컬 주소 검색 조회 함수. 키가 없으면 None 을 돌려준다."""
+    """카카오 로컬 주소 검색 조회 함수.
+
+    키가 없거나 거부되면 ProviderUnavailable 을 낸다. '결과 없음' 과 구분해야
+    그때 얻은 Photon 결과가 캐시에 확정값으로 남지 않는다.
+    """
     if not KAKAO_API_KEY:
-        return None
+        _warn("KAKAO_REST_API_KEY 가 없어 Photon(OSM) 만 사용합니다. 좌표 정확도가 떨어집니다.")
+
+        def no_key(_query: str):
+            raise ProviderUnavailable("카카오 키 없음")
+
+        return no_key
 
     session = requests.Session()
     session.headers.update({"Authorization": f"KakaoAK {KAKAO_API_KEY}"})
@@ -213,7 +247,7 @@ def _init_kakao():
 
     def kakao_lookup(query: str):
         if disabled["value"]:
-            return None
+            raise ProviderUnavailable("카카오 키 거부됨")
         # ", South Korea" 는 Photon 을 위한 접미사다. 카카오에는 방해만 된다.
         clean = re.sub(r",\s*South Korea\s*$", "", query).strip().strip(",")
         if not clean:
@@ -227,10 +261,10 @@ def _init_kakao():
             )
         except requests.RequestException as exc:
             raise GeocoderServiceError(f"카카오 요청 실패: {exc}") from exc
-        if resp.status_code == 401:
+        if resp.status_code in (401, 403):
             disabled["value"] = True
-            print("  ! 카카오 REST API 키가 거부되었습니다 (401) — 이후 Photon 만 씁니다.")
-            return None
+            _warn(f"카카오 REST API 키가 거부되었습니다 ({resp.status_code}). 이후 Photon 만 씁니다.")
+            raise ProviderUnavailable("카카오 키 거부됨")
         if resp.status_code in (429, 500, 502, 503, 504):
             raise GeocoderServiceError(f"카카오 일시 오류 {resp.status_code}")
         if resp.status_code != 200:
@@ -294,14 +328,7 @@ def _pick_kakao(docs, want_num):
 
 def _init_geocoders() -> list[tuple[str, object]]:
     """조회 순서대로 (이름, 함수) 목록을 만든다. 앞의 것이 실패하면 다음으로."""
-    geocoders = []
-    kakao = _init_kakao()
-    if kakao is not None:
-        geocoders.append(("kakao", kakao))
-    else:
-        print("  ! KAKAO_REST_API_KEY 가 없어 Photon(OSM) 만 사용합니다.")
-    geocoders.append(("photon", _init_photon()))
-    return geocoders
+    return [("kakao", _init_kakao()), ("photon", _init_photon())]
 
 
 def _load_cache() -> dict:
@@ -452,8 +479,8 @@ def _geocode_address(geocoders, raw_addr: str):
     """Geocode one address, trying each provider then each query variant.
 
     Returns (coords, tier, had_error) where coords is (lat, lon) or None.
-    `had_error` marks a transient failure: the caller must not cache those,
-    otherwise one network hiccup blacklists the address forever.
+    `had_error` marks a transient failure: the caller must not cache those as
+    final, otherwise one network hiccup or a rejected key sticks forever.
     """
     had_error = False
     queries = _clean_address(raw_addr)
@@ -465,6 +492,10 @@ def _geocode_address(geocoders, raw_addr: str):
                 # 질의 자체가 잘못된 경우 — 재시도해도 의미 없으므로 다음 변형으로.
                 print(f"    ! [{name}] 잘못된 질의 {query!r}: {exc}")
                 continue
+            except ProviderUnavailable:
+                # 이유는 이미 한 번 경고했다. 남은 변형도 같은 결과이므로 건너뛴다.
+                had_error = True
+                break
             except GeocoderServiceError as exc:
                 had_error = True
                 print(f"    ! [{name}] 지오코더 오류 {query!r}: {exc}")
@@ -496,8 +527,9 @@ def geocode_missing(df: pd.DataFrame, geocoders, cache: dict) -> pd.DataFrame:
             skipped += 1
             continue
 
-        if raw_addr in cache:
-            cached = cache[raw_addr]
+        cached = cache.get(raw_addr)
+        # provisional 은 앞순위 지오코더가 실패한 채 얻은 좌표다. 다시 조회한다.
+        if raw_addr in cache and not (cached and cached.get("provisional")):
             if cached:
                 df.at[idx, "lat"] = cached["coords"][0]
                 df.at[idx, "lon"] = cached["coords"][1]
@@ -508,10 +540,16 @@ def geocode_missing(df: pd.DataFrame, geocoders, cache: dict) -> pd.DataFrame:
             df.at[idx, "lat"] = coords[0]
             df.at[idx, "lon"] = coords[1]
             cache[raw_addr] = {"coords": [coords[0], coords[1]], "tier": tier}
+            if had_error:
+                cache[raw_addr]["provisional"] = True
             tiers[tier] = tiers.get(tier, 0) + 1
             resolved += 1
         elif had_error:
             # 일시적 실패 — 캐싱하지 않고 다음 실행에서 다시 시도한다.
+            # 지난 실행의 임시 좌표가 있으면 핀을 빼는 대신 그것을 쓴다.
+            if cached:
+                df.at[idx, "lat"] = cached["coords"][0]
+                df.at[idx, "lon"] = cached["coords"][1]
             failed += 1
             continue
         else:
@@ -736,17 +774,21 @@ def _local_write_allowed(argv) -> bool:
     return "--local" in argv or os.environ.get("ALLOW_LOCAL_WRITE") == "1"
 
 
-def _previous_data_date() -> str:
-    """직전 map_data.json 이 어느 날짜 기준인지. 없으면 빈 문자열."""
+def _previous_metadata() -> dict:
+    """직전 map_data.json 의 metadata. 없으면 빈 dict."""
     if not os.path.exists(OUTPUT_FILE):
-        return ""
+        return {}
     try:
         with open(OUTPUT_FILE, "r", encoding="utf-8") as f:
             payload = json.load(f)
     except (json.JSONDecodeError, OSError):
-        return ""
-    metadata = (payload or {}).get("metadata") or {}
-    return _safe_str(metadata.get("data_date"))
+        return {}
+    return (payload or {}).get("metadata") or {}
+
+
+def _previous_data_date() -> str:
+    """직전 map_data.json 이 어느 날짜 기준인지. 없으면 빈 문자열."""
+    return _safe_str(_previous_metadata().get("data_date"))
 
 
 def _csv_stamp(path: str) -> str:
@@ -756,23 +798,50 @@ def _csv_stamp(path: str) -> str:
 
 
 def _reject_stale_sources(paths: list[str], argv) -> str | None:
-    """고른 CSV 가 이미 배포된 데이터보다 오래됐으면 이유를 돌려준다."""
+    """고른 CSV 중 하나라도 이미 배포된 데이터보다 오래됐으면 이유를 돌려준다."""
     if "--allow-stale" in argv:
         return None
     previous = _previous_data_date()
     if not previous:
         return None
     stamps = [(path, _csv_stamp(path)) for path in paths]
-    newest = max((stamp for _, stamp in stamps if stamp), default="")
-    if not newest or newest >= previous:
+    oldest = min((stamp for _, stamp in stamps if stamp), default="")
+    if not oldest or oldest >= previous:
         return None
     listing = "\n".join(
         f"      {os.path.basename(path)} ({stamp or '날짜 없음'})" for path, stamp in stamps
     )
     return (
-        f"고른 CSV 가 현재 배포된 데이터({previous})보다 오래됐습니다 (최신 {newest}).\n"
+        f"고른 CSV 가 현재 배포된 데이터({previous})보다 오래됐습니다 (가장 오래된 것 {oldest}).\n"
         f"{listing}\n"
         "    수집기를 먼저 돌리거나, 정말 되돌릴 생각이면 --allow-stale 을 주세요."
+    )
+
+
+def _shrink_allowed(argv) -> bool:
+    return "--allow-shrink" in argv or os.environ.get("ALLOW_SHRINK") == "1"
+
+
+def _reject_shrunk_counts(previous: dict, current: dict, argv) -> str | None:
+    """매장 수가 직전보다 크게 줄었으면 이유를 돌려준다.
+
+    부분 수집을 그대로 통합하면 빠진 매장이 전부 '사라짐' 으로 찍힌다.
+    직전 기록이 없는 항목은 비교하지 않는다.
+    """
+    if _shrink_allowed(argv):
+        return None
+    shrunk = []
+    for name, before in previous.items():
+        now = current.get(name, 0)
+        if before > 0 and (before - now) / before >= MAX_SHRINK_RATIO:
+            shrunk.append(f"      {name}: {before} -> {now}")
+    if not shrunk:
+        return None
+    listing = "\n".join(shrunk)
+    return (
+        f"매장 수가 직전보다 {MAX_SHRINK_RATIO:.0%} 이상 줄었습니다. 수집이 덜 됐을 수 있습니다.\n"
+        f"{listing}\n"
+        "    실제로 줄어든 것이 맞으면 --allow-shrink (또는 ALLOW_SHRINK=1) 를 주세요."
     )
 
 
@@ -923,7 +992,7 @@ def main(argv=None) -> int:
     source_dfs = []
 
     chosen = []
-    for pattern, _label, _has_coords in CSV_PATTERNS:
+    for pattern, _label in CSV_PATTERNS:
         path = find_latest_csv(pattern)
         if path:
             chosen.append(path)
@@ -932,15 +1001,17 @@ def main(argv=None) -> int:
         print(f"\n!! {stale}")
         return 3
 
-    for pattern, label, has_coords in CSV_PATTERNS:
+    previous_meta = _previous_metadata()
+    source_counts = {}
+
+    for pattern, label in CSV_PATTERNS:
         path = find_latest_csv(pattern)
         if not path:
             print(f"  ! {label}: '{pattern}' 에 해당하는 CSV 없음 — 건너뜀")
             continue
         df = load_and_normalize(path, label)
         print(f"  {label}: {os.path.basename(path)} ({len(df)} rows)")
-        if not has_coords:
-            df = geocode_missing(df, geocoders, cache)
+        source_counts[label] = len(df)
         source_dfs.append(df)
 
     if not source_dfs:
@@ -948,6 +1019,11 @@ def main(argv=None) -> int:
         print("!! 수집기가 먼저 실행됐는지, 경로가 맞는지 확인하세요.")
         _save_cache(cache)
         return 1
+
+    shrunk = _reject_shrunk_counts(previous_meta.get("source_counts") or {}, source_counts, argv)
+    if shrunk:
+        print(f"\n!! {shrunk}")
+        return 4
 
     combined = pd.concat(source_dfs, ignore_index=True)
     raw_count = len(combined)
@@ -958,6 +1034,18 @@ def main(argv=None) -> int:
     # 조금 다른 같은 매장이 두 개의 핀으로 남는다. 링크의 매장 번호는 세 채널이
     # 공유하므로, 번호가 있으면 그것을 묶음 키로 쓴다.
     combined["group_key"] = combined.apply(_group_key, axis=1)
+
+    # source_counts 가 없던 옛 파일과 비교할 때도 전체 건수는 확인한다.
+    previous_counts = previous_meta.get("counts") or {}
+    previous_total = previous_counts.get("active", 0) + previous_counts.get("unmapped", 0)
+    store_count = combined["group_key"].nunique()
+    shrunk = _reject_shrunk_counts({"전체": previous_total}, {"전체": store_count}, argv)
+    if shrunk:
+        print(f"\n!! {shrunk}")
+        return 4
+
+    # 좌표가 이미 있는 행은 건드리지 않는다.
+    combined = geocode_missing(combined, geocoders, cache)
 
     combined = (
         combined.groupby("group_key", group_keys=False)
@@ -980,6 +1068,8 @@ def main(argv=None) -> int:
     history = _load_history()
     previous = _load_previous_features()
     counts = apply_history(geojson, history, previous, today, unmapped_keys)
+    # 다음 주 급감 여부를 채널별로 비교하기 위한 기준값.
+    geojson["metadata"]["source_counts"] = source_counts
 
     _write_json_atomic(OUTPUT_FILE, geojson)
     _save_history(history, today)

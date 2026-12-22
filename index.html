@@ -1492,6 +1492,8 @@
         }
 
         var fallbackLastModified = null;
+        // 아래 catch 는 데이터 로딩과 화면 그리기 오류를 함께 받는다. 둘을 구분한다.
+        var dataLoaded = false;
 
         // 하드코딩된 날짜는 주간 갱신을 따라가지 못한다. consolidate.py 가
         // 넣어 주는 metadata.data_date 를 쓰고, 없으면 응답 헤더로 떨어진다.
@@ -1524,6 +1526,7 @@
             return res.json();
           })
           .then(geojson => {
+            dataLoaded = true;
             document.getElementById('status').style.display = 'none';
             dataMeta = geojson.metadata || {};
             showDataDate(dataMeta.data_date || fallbackLastModified);
@@ -1649,8 +1652,11 @@
               }
             })
            .catch(err => {
+            console.error(err);
             var status = document.getElementById('status');
-            status.textContent = '데이터를 불러오는 중 오류가 발생했습니다. 페이지를 새로고침 해주세요.';
+            status.textContent = dataLoaded
+              ? '지도를 표시하는 중 오류가 발생했습니다. 잠시 후 다시 방문해주세요.'
+              : '데이터를 불러오는 중 오류가 발생했습니다. 페이지를 새로고침 해주세요.';
             status.style.display = 'block';
             status.style.color = 'red';
           });

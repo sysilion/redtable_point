@@ -25,9 +25,9 @@ USER_AGENT = (
 REQUEST_TIMEOUT_S = float(os.environ.get("COLLECTOR_TIMEOUT_S", "15"))
 REQUEST_RETRIES = int(os.environ.get("COLLECTOR_RETRIES", "3"))
 MAX_OFFSET = int(os.environ.get("COLLECTOR_MAX_OFFSET", "200"))
-# 목록 요청이 이 횟수만큼 연속 실패하면 중단한다(끝없이 도는 것을 막는다).
-MAX_CONSECUTIVE_FAILURES = int(os.environ.get("COLLECTOR_MAX_FAILURES", "5"))
-OUTPUT_DIR = os.environ.get("COLLECTOR_OUTPUT_DIR", os.getcwd())
+# 기본값은 프로젝트 루트다. consolidate.py 가 같은 곳에서 CSV 를 찾는다.
+PROJECT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+OUTPUT_DIR = os.environ.get("COLLECTOR_OUTPUT_DIR") or PROJECT_DIR
 
 CSV_COLUMNS = ["Title", "Address", "Phone", "Category", "Link"]
 
@@ -127,24 +127,24 @@ def _parse_place(place) -> dict | None:
 
 
 def scrape_store_list(label: str, url_template: str, output_prefix: str) -> int:
-    """Walk the offset-paged store list until it runs dry, then write a CSV."""
+    """Walk the offset-paged store list until it runs dry, then write a CSV.
+
+    한 페이지라도 못 읽으면 CSV 를 쓰지 않고 실패한다. 빠진 페이지의 매장이
+    통합 단계에서 '제휴 목록에서 빠짐' 으로 둔갑하기 때문이다.
+    """
     session = make_session()
     rows: list[dict] = []
     seen_links: set[str] = set()
     parse_failures = 0
-    consecutive_failures = 0
     last_offset = 0
 
     for offset in range(1, MAX_OFFSET + 1):
         last_offset = offset
         soup = fetch_soup(session, url_template.format(offset))
         if soup is None:
-            consecutive_failures += 1
-            if consecutive_failures >= MAX_CONSECUTIVE_FAILURES:
-                print(f"  ! 연속 {consecutive_failures}회 실패 — 중단합니다.")
-                break
-            continue
-        consecutive_failures = 0
+            # fetch_soup 이 이미 재시도까지 마친 뒤다.
+            print(f"!! {label}: 오프셋 {offset} 목록을 가져오지 못해 CSV 를 쓰지 않습니다.")
+            return 1
 
         places = soup.find_all("div", class_="col-lg-4 col-md-4")
         if not places:
