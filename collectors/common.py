@@ -25,7 +25,9 @@ USER_AGENT = (
 REQUEST_TIMEOUT_S = float(os.environ.get("COLLECTOR_TIMEOUT_S", "15"))
 REQUEST_RETRIES = int(os.environ.get("COLLECTOR_RETRIES", "3"))
 MAX_OFFSET = int(os.environ.get("COLLECTOR_MAX_OFFSET", "200"))
-OUTPUT_DIR = os.environ.get("COLLECTOR_OUTPUT_DIR", os.getcwd())
+# 기본값은 프로젝트 루트다. consolidate.py 가 같은 곳에서 CSV 를 찾는다.
+PROJECT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+OUTPUT_DIR = os.environ.get("COLLECTOR_OUTPUT_DIR") or PROJECT_DIR
 
 CSV_COLUMNS = ["Title", "Address", "Phone", "Category", "Link"]
 

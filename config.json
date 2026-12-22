@@ -1,5 +1,5 @@
 {
-    "GOODS_TOOLS_DIR": "/Users/sysilion/goods_tools",
+    "GOODS_TOOLS_DIR": ".",
     "CSV_PATTERNS": [
         ["must_eat_data_*.csv", "redtable"],
         ["ydp_store_data_*.csv", "ydp"],

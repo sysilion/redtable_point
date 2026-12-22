@@ -32,7 +32,7 @@ PROJECT_DIR = os.path.dirname(SCRIPT_DIR)
 CONFIG_FILE = os.path.join(PROJECT_DIR, "config.json")
 
 DEFAULT_CONFIG = {
-    "GOODS_TOOLS_DIR": "/Users/sysilion/goods_tools",
+    "GOODS_TOOLS_DIR": ".",
     "CSV_PATTERNS": [
         ["must_eat_data_*.csv", "redtable"],
         ["ydp_store_data_*.csv", "ydp"],
@@ -56,7 +56,11 @@ def load_config() -> dict:
 
 
 CONFIG = load_config()
-GOODS_TOOLS_DIR = os.environ.get("GOODS_TOOLS_DIR", CONFIG["GOODS_TOOLS_DIR"])
+# 설정 파일의 상대경로는 실행 위치가 아니라 프로젝트 루트 기준이다. 수집기도
+# 기본으로 프로젝트 루트에 CSV 를 쓴다. 환경변수는 준 값을 그대로 쓴다.
+GOODS_TOOLS_DIR = os.environ.get("GOODS_TOOLS_DIR") or os.path.normpath(
+    os.path.join(PROJECT_DIR, CONFIG["GOODS_TOOLS_DIR"])
+)
 CSV_PATTERNS = CONFIG["CSV_PATTERNS"]
 GEOCODE_DELAY_S = CONFIG["GEOCODE_DELAY_S"]
 GEOCODE_TIMEOUT_S = CONFIG["GEOCODE_TIMEOUT_S"]
